@@ -258,6 +258,9 @@ def main():
                 unknown_streak += 1
                 if unknown_streak == 15:  # ~15 min of weirdness: worth a look
                     alert(page, state, details, shows)
+                if unknown_streak >= 30:  # start fresh (the service restarts us)
+                    log("Still can't read the page; exiting so the browser restarts.")
+                    sys.exit(1)
             else:
                 unknown_streak = 0
                 now = time.time()
