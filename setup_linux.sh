@@ -22,9 +22,17 @@ sudo .venv/bin/python -m playwright install-deps chromium
 .venv/bin/python -m playwright install chromium
 
 if [ ! -f .env ]; then
-  echo "==> Telegram details (input is hidden)"
-  read -rsp "TELEGRAM_BOT_TOKEN: " TOKEN; echo
+  echo "==> Telegram details (input is hidden; paste with Ctrl+Shift+V or right-click)"
+  while true; do
+    read -rsp "TELEGRAM_BOT_TOKEN: " TOKEN; echo
+    TOKEN="$(echo "$TOKEN" | tr -d '[:space:]')"; TOKEN="${TOKEN#bot}"
+    NAME="$(curl -s "https://api.telegram.org/bot${TOKEN}/getMe" | grep -o '"username":"[^"]*"' || true)"
+    if [ -n "$NAME" ]; then echo "    token OK (bot ${NAME#*:})"; break; fi
+    echo "    Telegram doesn't recognise that token (got ${#TOKEN} characters). Try again."
+  done
   read -rsp "TELEGRAM_CHAT_ID: " CHAT; echo
+  CHAT="$(echo "$CHAT" | tr -d '[:space:]')"
+  echo "    chat id received (${#CHAT} characters)"
   umask 077
   printf 'TELEGRAM_BOT_TOKEN=%s\nTELEGRAM_CHAT_ID=%s\nRUN_MINUTES=0\n' "$TOKEN" "$CHAT" > .env
 fi
