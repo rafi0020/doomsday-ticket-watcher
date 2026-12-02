@@ -68,6 +68,26 @@ def load_movie_page(page):
     page.wait_for_timeout(2_500)
 
 
+FAILED_REQUESTS = []  # filled by listeners in main(); shown in debug output
+
+
+def dump_debug(page):
+    """Log what the page actually shows; with DEBUG=1 also save a screenshot + HTML."""
+    try:
+        body = page.inner_text("body")[:800].replace("\n", " | ")
+        log(f"  debug: url={page.url} title={page.title()!r}")
+        log(f"  debug: text={body!r}")
+        for r in FAILED_REQUESTS[-10:]:
+            log(f"  debug: request problem: {r}")
+        if os.getenv("DEBUG"):
+            os.makedirs("debug", exist_ok=True)
+            page.screenshot(path="debug/page.png", full_page=True)
+            with open("debug/page.html", "w", encoding="utf-8") as f:
+                f.write(page.content())
+    except Exception as e:
+        log(f"  debug failed: {e}")
+
+
 def first_day_button(page):
     return page.locator("button", has_text=re.compile(rf"\b{re.escape(FIRST_DAY)}\b"))
 
@@ -77,7 +97,8 @@ def check(page):
     try:
         load_movie_page(page)
     except Exception as e:
-        return UNKNOWN, f"page didn't load properly: {e}", []
+        dump_debug(page)
+        return UNKNOWN, f"page didn't load properly: {str(e).splitlines()[0]}", []
 
     text = page.inner_text("body")
     if "bookings open closer to release" in text.lower():
@@ -215,6 +236,10 @@ def main():
         page = browser.new_page(user_agent=(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"))
+        page.on("requestfailed", lambda r: FAILED_REQUESTS.append(
+            f"FAILED {r.url[:120]} ({r.failure})"))
+        page.on("response", lambda r: r.status >= 400 and FAILED_REQUESTS.append(
+            f"HTTP {r.status} {r.url[:120]}"))
         while True:
             try:
                 state, details, shows = check(page)
@@ -223,6 +248,8 @@ def main():
             log(f"{state}: {details}")
 
             if args.once:
+                if os.getenv("DEBUG") and state != UNKNOWN:
+                    dump_debug(page)
                 for s in shows:
                     log(f"  {s['branch']} ({s['hall']}) {s['time']} {s['extra']}")
                 break
