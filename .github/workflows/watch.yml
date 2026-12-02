@@ -1,0 +1,40 @@
+name: Doomsday ticket watcher
+
+on:
+  schedule:
+    # Hourly. Only one run watches at a time; the next one waits in the queue
+    # and takes over as soon as the current run hits its time limit.
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Just send a test Telegram message"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ inputs.test && 'test' || 'watcher' }}
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Watch
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_MINUTES: "340"
+        run: python doomsday_watch.py ${{ inputs.test && '--test' || '' }}
