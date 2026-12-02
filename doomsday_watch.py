@@ -26,7 +26,7 @@ import random
 import re
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import requests
 from playwright.sync_api import sync_playwright
@@ -210,12 +210,41 @@ def alert(page, state, details, shows):
                  f"the bot can't read it. Check manually: {MOVIE_URL}\n\n{html.escape(details)}")
 
 
+# ---------------------------------------------------------------- drill
+def drill(slug, day):
+    """Run the real check + alert flow once against a movie that's on sale now."""
+    global MOVIE_URL, MOVIE_NAME, FIRST_DAY
+    MOVIE_URL = f"https://starcineplex.com/movies/{slug}"
+    MOVIE_NAME = "🧪 DRILL " + slug.replace("-", " ").title()
+    tomorrow = date.today() + timedelta(days=1)
+    FIRST_DAY = day or f"{tomorrow.day} {tomorrow:%b}"
+    log(f"Drill: {MOVIE_URL} on {FIRST_DAY}")
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        state, details, shows = check(page)
+        log(f"{state}: {details}")
+        if state in (OPEN, DAY1):
+            alert(page, state, details, shows)
+            log("Drill done: check Telegram.")
+        else:
+            log("Drill found nothing bookable; try another movie or --day.")
+        browser.close()
+
+
 # ---------------------------------------------------------------- main loop
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true", help="run a single check and exit")
     ap.add_argument("--test", action="store_true", help="send a test Telegram message and exit")
+    ap.add_argument("--drill", metavar="MOVIE_SLUG",
+                    help="full alert rehearsal on a movie that's on sale now, e.g. spider-man-brand-new-day")
+    ap.add_argument("--day", help="date button text for --drill, e.g. '3 Dec'")
     args = ap.parse_args()
+
+    if args.drill:
+        drill(args.drill, args.day)
+        return
 
     if args.test:
         ok = telegram(f"✅ Test from your {MOVIE_NAME} ticket watcher. Alerts will arrive here.")
