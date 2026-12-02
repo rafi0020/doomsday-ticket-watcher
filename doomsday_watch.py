@@ -89,7 +89,9 @@ def dump_debug(page):
 
 
 def first_day_button(page):
-    return page.locator("button", has_text=re.compile(rf"\b{re.escape(FIRST_DAY)}\b"))
+    # Button text runs together ("Tomorrow3 Dec", "Fri18 Dec"), so a leading \b
+    # never matches; just make sure "3 Dec" isn't the tail of "13 Dec".
+    return page.locator("button", has_text=re.compile(rf"(?<!\d){re.escape(FIRST_DAY)}\b"))
 
 
 def check(page):
@@ -155,7 +157,7 @@ def seat_links(page, shows):
             load_movie_page(page)
             first_day_button(page).first.click()
             page.wait_for_timeout(2_000)
-            btn = page.locator("button", has_text=TIME_RE).nth(s["index"])
+            btn = page.locator("button", has_text=re.compile(r"^\s*" + TIME_RE.pattern, re.I)).nth(s["index"])
             btn.click()
             page.wait_for_url(re.compile(r"/shows/.+/seats"), timeout=15_000)
             s["url"] = page.url
