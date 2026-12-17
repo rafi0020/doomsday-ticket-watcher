@@ -6,12 +6,16 @@ date in the page's date strip, and messages you on Telegram the moment booking
 opens and whenever a show on ANY date becomes bookable (new shows, or shows
 that sold out and came back), with direct seat-selection links.
 
+Anyone who opens the bot and presses Start (or sends /start) is subscribed and
+gets the same alerts. /stop unsubscribes.
+
 Built to run on GitHub Actions (see .github/workflows/watch.yml), but works
 anywhere with Python.
 
 Environment variables:
   TELEGRAM_BOT_TOKEN   from @BotFather
-  TELEGRAM_CHAT_ID     your chat id
+  TELEGRAM_CHAT_ID     your chat id (several allowed, comma-separated; always notified)
+  SUBSCRIBERS_FILE     where subscribers are remembered (default: subscribers.json next to this script)
   RUN_MINUTES          stop after this many minutes (0 = run forever)
   WATCH_UNTIL          last day to watch, YYYY-MM-DD (default 2027-01-31)
 
@@ -23,6 +27,7 @@ Usage:
 
 import argparse
 import html
+import json
 import os
 import random
 import re
@@ -46,6 +51,8 @@ TELEGRAM_CHUNK = 3500              # Telegram caps messages at 4096 characters
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+SUBSCRIBERS_FILE = os.getenv("SUBSCRIBERS_FILE") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "subscribers.json")
 RUN_MINUTES = float(os.getenv("RUN_MINUTES", "0") or 0)
 
 # ---------------------------------------------------------------- states
@@ -214,26 +221,129 @@ def show_lines(shows):
 
 
 # ---------------------------------------------------------------- telegram
-def telegram(text):
-    log("TELEGRAM:\n" + re.sub(r"<[^>]+>", "", text))
-    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
-        log("Telegram not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)")
-        return False
+def _api(method, **data):
+    return requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}",
+                         data=data, timeout=15)
+
+
+def owner_ids():
+    """Chat ids from TELEGRAM_CHAT_ID (comma-separated). Always notified."""
+    return [c.strip() for c in TELEGRAM_CHAT_ID.replace(";", ",").split(",") if c.strip()]
+
+
+def load_subs():
+    try:
+        with open(SUBSCRIBERS_FILE) as f:
+            d = json.load(f)
+        return {"offset": int(d.get("offset", 0)), "chats": [str(c) for c in d.get("chats", [])]}
+    except FileNotFoundError:
+        return {"offset": 0, "chats": []}
+    except Exception as e:
+        log(f"could not read {SUBSCRIBERS_FILE}: {e}")
+        return {"offset": 0, "chats": []}
+
+
+def save_subs(d):
+    tmp = SUBSCRIBERS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, SUBSCRIBERS_FILE)
+
+
+def recipients():
+    return list(dict.fromkeys(owner_ids() + load_subs()["chats"]))
+
+
+def _tail(chat_id):
+    return "..." + str(chat_id)[-3:]
+
+
+def send_to(chat_id, text):
+    """One chat. Returns True on success. A chat that blocked the bot is dropped."""
     for attempt in range(3):
         try:
-            r = requests.post(
-                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-                data={"chat_id": TELEGRAM_CHAT_ID, "text": text,
-                      "parse_mode": "HTML", "disable_web_page_preview": "true"},
-                timeout=15,
-            )
+            r = _api("sendMessage", chat_id=chat_id, text=text,
+                     parse_mode="HTML", disable_web_page_preview="true")
             if r.ok:
                 return True
-            log(f"telegram error {r.status_code}: {r.text}")
+            if r.status_code in (400, 403) and ("blocked" in r.text or "chat not found" in r.text
+                                                or "deactivated" in r.text):
+                log(f"chat {_tail(chat_id)} can't be reached ({r.status_code}); unsubscribing it")
+                forget_chat(chat_id)
+                return False
+            log(f"telegram error {r.status_code} for chat {_tail(chat_id)}: {r.text[:200]}")
+            if r.status_code == 429:
+                try:
+                    time.sleep(min(10, r.json().get("parameters", {}).get("retry_after", 3)))
+                    continue
+                except Exception:
+                    pass
         except Exception as e:
-            log(f"telegram failed: {e}")
+            log(f"telegram failed for chat {_tail(chat_id)}: {e}")
         time.sleep(3)
     return False
+
+
+def forget_chat(chat_id):
+    d = load_subs()
+    if str(chat_id) in d["chats"]:
+        d["chats"].remove(str(chat_id))
+        save_subs(d)
+
+
+def refresh_subscribers():
+    """Pick up people who pressed Start (or sent /stop) since the last check."""
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    d = load_subs()
+    try:
+        r = _api("getUpdates", offset=d["offset"], timeout=0, allowed_updates='["message"]')
+        if not r.ok:
+            log(f"getUpdates error {r.status_code}: {r.text[:200]}")
+            return
+        updates = r.json().get("result", [])
+    except Exception as e:
+        log(f"getUpdates failed: {e}")
+        return
+    if not updates:
+        return
+    welcome, goodbye = [], []
+    for u in updates:
+        d["offset"] = max(d["offset"], u["update_id"] + 1)
+        m = u.get("message") or {}
+        chat = m.get("chat") or {}
+        if chat.get("type") != "private":
+            continue
+        cid = str(chat["id"])
+        cmd = (m.get("text") or "").strip().split()[:1]
+        cmd = cmd[0].split("@")[0].lower() if cmd else ""
+        if cmd == "/start" and cid not in d["chats"]:
+            d["chats"].append(cid)
+            welcome.append(cid)
+        elif cmd == "/stop" and cid in d["chats"]:
+            d["chats"].remove(cid)
+            goodbye.append(cid)
+    save_subs(d)   # confirm the updates first so a crash can't replay them
+    for cid in welcome:
+        log(f"new subscriber {_tail(cid)} ({len(d['chats'])} total)")
+        send_to(cid, f"✅ You're subscribed to <b>{MOVIE_NAME}</b> ticket alerts. "
+                     f"I'll message you when shows become bookable.\nSend /stop to unsubscribe.")
+    for cid in goodbye:
+        log(f"unsubscribed {_tail(cid)} ({len(d['chats'])} total)")
+        send_to(cid, "You're unsubscribed. Send /start to subscribe again.")
+
+
+def telegram(text):
+    """Send to the owner chat(s) and every subscriber. True if at least one got it."""
+    log("TELEGRAM:\n" + re.sub(r"<[^>]+>", "", text))
+    if not (TELEGRAM_BOT_TOKEN and (TELEGRAM_CHAT_ID or load_subs()["chats"])):
+        log("Telegram not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)")
+        return False
+    sent = 0
+    for cid in recipients():
+        sent += bool(send_to(cid, text))
+    log(f"sent to {sent}/{len(recipients())} chat(s)")
+    return sent > 0
 
 
 def alert(page, state, details, shows):
@@ -289,6 +399,7 @@ def main():
         return
 
     if args.test:
+        refresh_subscribers()
         ok = telegram(f"✅ Test from your {MOVIE_NAME} ticket watcher. Alerts will arrive here.")
         sys.exit(0 if ok else 1)
 
@@ -312,6 +423,7 @@ def main():
         page.on("response", lambda r: r.status >= 400 and FAILED_REQUESTS.append(
             f"HTTP {r.status} {r.url[:120]}"))
         while True:
+            refresh_subscribers()
             try:
                 state, details, shows = check(page)
             except Exception as e:
