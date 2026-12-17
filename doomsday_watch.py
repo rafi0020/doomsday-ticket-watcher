@@ -1,9 +1,10 @@
 """
 Avengers: Doomsday ticket watcher for Star Cineplex -> Telegram.
 
-Loads the public movie page in a headless browser every minute and messages
-you on Telegram the moment booking opens, and again when first-day (Dec 18)
-shows are bookable, with direct seat-selection links.
+Loads the public movie page in a headless browser every minute, looks at every
+date in the page's date strip, and messages you on Telegram the moment booking
+opens and whenever a show on ANY date becomes bookable (new shows, or shows
+that sold out and came back), with direct seat-selection links.
 
 Built to run on GitHub Actions (see .github/workflows/watch.yml), but works
 anywhere with Python.
@@ -12,6 +13,7 @@ Environment variables:
   TELEGRAM_BOT_TOKEN   from @BotFather
   TELEGRAM_CHAT_ID     your chat id
   RUN_MINUTES          stop after this many minutes (0 = run forever)
+  WATCH_UNTIL          last day to watch, YYYY-MM-DD (default 2027-01-31)
 
 Usage:
   python doomsday_watch.py            # watch
@@ -26,7 +28,7 @@ import random
 import re
 import sys
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 
 import requests
 from playwright.sync_api import sync_playwright
@@ -34,13 +36,13 @@ from playwright.sync_api import sync_playwright
 # ---------------------------------------------------------------- settings
 MOVIE_URL = "https://starcineplex.com/movies/avengers-doomsday"
 MOVIE_NAME = "Avengers: Doomsday"
-FIRST_DAY = "18 Dec"               # matches the date button text on the movie page
-STOP_AFTER = date(2026, 12, 19)    # nothing left to watch after this
+DATE_RE = re.compile(r"(?<!\d)(\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec))\b")
+ONLY_DATE = None                   # None = watch every date; "20 Dec" = just that one (drill)
+STOP_AFTER = date.fromisoformat(os.getenv("WATCH_UNTIL") or "2027-01-31")
 
 CHECK_EVERY_SECONDS = (50, 70)     # random wait between checks
-REMIND_EVERY_MINUTES = 10          # repeat the alert while shows are on sale...
-MAX_REMINDERS = 3                  # ...this many times, in case you missed it
-MAX_SEAT_LINKS = 10                # direct seat links to collect per alert
+MAX_SEAT_LINKS = 15                # direct seat links to collect per alert
+TELEGRAM_CHUNK = 3500              # Telegram caps messages at 4096 characters
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
@@ -48,8 +50,8 @@ RUN_MINUTES = float(os.getenv("RUN_MINUTES", "0") or 0)
 
 # ---------------------------------------------------------------- states
 CLOSED = "closed"   # "Bookings open closer to release"
-OPEN = "open"       # booking open, but no bookable first-day show seen
-DAY1 = "day1"       # first-day show(s) bookable
+OPEN = "open"       # booking open, but no bookable show on any date
+DAY1 = "onsale"     # at least one show bookable (name kept from the first-day version)
 UNKNOWN = "unknown" # page looked unfamiliar
 
 TIME_RE = re.compile(r"\d{1,2}:\d{2}\s*[AP]M", re.I)
@@ -88,14 +90,22 @@ def dump_debug(page):
         log(f"  debug failed: {e}")
 
 
-def first_day_button(page):
-    # Button text runs together ("Tomorrow3 Dec", "Fri18 Dec"), so a leading \b
-    # never matches; just make sure "3 Dec" isn't the tail of "13 Dec".
-    return page.locator("button", has_text=re.compile(rf"(?<!\d){re.escape(FIRST_DAY)}\b"))
+def date_buttons(page):
+    """Locator for the quick date strip buttons (text runs together: "Sat19 Dec")."""
+    return page.locator("button", has_text=DATE_RE)
+
+
+def date_label(btn):
+    m = DATE_RE.search(btn.inner_text())
+    return m.group(1) if m else None
+
+
+def date_button(page, label):
+    return page.locator("button", has_text=re.compile(rf"(?<!\d){re.escape(label)}\b")).first
 
 
 def check(page):
-    """Return (state, details, shows) for the movie page."""
+    """Return (state, details, shows); every show dict carries its date label."""
     try:
         load_movie_page(page)
     except Exception as e:
@@ -106,20 +116,33 @@ def check(page):
     if "bookings open closer to release" in text.lower():
         return CLOSED, "Bookings open closer to release", []
 
-    day_btn = first_day_button(page)
-    if day_btn.count() == 0:
+    n = date_buttons(page).count()
+    if n == 0:
         shows = showtimes(page)
         if not shows and "pick a showtime" not in text.lower():
             return UNKNOWN, "no 'bookings closed' message and no showtimes found", []
-        return OPEN, (f"Booking is open, but {FIRST_DAY} isn't in the quick date list yet. "
-                      f"Open the page and use 'Pick date'."), []
+        for s in shows:
+            s["date"] = "this page"
+        bookable = [s for s in shows if s["bookable"]]
+        if bookable:
+            return DAY1, f"{len(bookable)} bookable show(s)", bookable
+        return OPEN, "Booking is open, but no date buttons or bookable shows found.", []
 
-    day_btn.first.click()
-    page.wait_for_timeout(2_500)
-    shows = [s for s in showtimes(page) if s["bookable"]]
-    if shows:
-        return DAY1, f"{len(shows)} bookable show(s) on {FIRST_DAY}", shows
-    return OPEN, f"Booking is open, but no bookable shows on {FIRST_DAY} yet.", []
+    labels = [date_label(date_buttons(page).nth(i)) for i in range(n)]
+    found = []
+    for label in labels:
+        if not label or (ONLY_DATE and label != ONLY_DATE):
+            continue
+        date_button(page, label).click()
+        page.wait_for_timeout(2_000)
+        for s in showtimes(page):
+            if s["bookable"]:
+                s["date"] = label
+                found.append(s)
+    if found:
+        days = sorted({s["date"] for s in found}, key=labels.index)
+        return DAY1, f"{len(found)} bookable show(s) on {', '.join(days)}", found
+    return OPEN, f"Booking is open, but no bookable shows on {', '.join(l for l in labels if l)}.", []
 
 
 def showtimes(page):
@@ -155,23 +178,39 @@ def seat_links(page, shows):
     for s in shows[:MAX_SEAT_LINKS]:
         try:
             load_movie_page(page)
-            first_day_button(page).first.click()
+            date_button(page, s["date"]).click()
             page.wait_for_timeout(2_000)
             btn = page.locator("button", has_text=re.compile(r"^\s*" + TIME_RE.pattern, re.I)).nth(s["index"])
-            btn.click()
-            page.wait_for_url(re.compile(r"/shows/.+/seats"), timeout=15_000)
+            btn.click(timeout=4_000)  # sold out in the meantime -> disabled -> skip fast
+            page.wait_for_url(re.compile(r"/shows/.+/seats"), timeout=10_000)
             s["url"] = page.url
         except Exception as e:
-            log(f"couldn't get seat link for {s['branch']} {s['time']}: {e}")
+            log(f"no seat link for {s['date']} {s['branch']} {s['time']} (probably just sold out): {str(e).splitlines()[0]}")
     return shows
 
 
+def show_key(s):
+    return (s["date"], s["branch"], s["hall"], s["time"])
+
+
 def show_lines(shows):
-    out = []
+    """HTML lines grouped by date, as a list of ready-to-send chunks."""
+    lines, last_date = [], None
     for s in shows:
+        if s["date"] != last_date:
+            lines.append(f"\n<b>{html.escape(s['date'])}</b>")
+            last_date = s["date"]
         label = html.escape(f"{s['branch']} ({s['hall']}) {s['time']} {s['extra']}".strip())
-        out.append(f'• <a href="{s["url"]}">{label}</a>' if s.get("url") else f"• {label}")
-    return "\n".join(out)
+        lines.append(f'• <a href="{s["url"]}">{label}</a>' if s.get("url") else f"• {label}")
+    chunks, cur = [], ""
+    for line in lines:
+        if cur and len(cur) + len(line) + 1 > TELEGRAM_CHUNK:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 
 # ---------------------------------------------------------------- telegram
@@ -200,10 +239,12 @@ def telegram(text):
 def alert(page, state, details, shows):
     if state == DAY1:
         # Send the headline instantly, then follow up with direct seat links.
-        telegram(f"🚨🎟 <b>{MOVIE_NAME}: {FIRST_DAY} TICKETS ON SALE!</b>\n\n"
+        telegram(f"🚨🎟 <b>{MOVIE_NAME}: TICKETS ON SALE!</b>\n\n"
                  f"{html.escape(details)}\n\nBuy now: {MOVIE_URL}")
         shows = seat_links(page, shows)
-        telegram(f"🎟 <b>{FIRST_DAY} shows, tap to pick seats:</b>\n\n{show_lines(shows)}")
+        for i, chunk in enumerate(show_lines(shows)):
+            head = "🎟 <b>Bookable shows, tap to pick seats:</b>\n" if i == 0 else ""
+            telegram(head + chunk)
     elif state == OPEN:
         telegram(f"🚨 <b>{MOVIE_NAME}: BOOKING IS OPEN!</b>\n\n"
                  f"{html.escape(details)}\n\nBuy now: {MOVIE_URL}")
@@ -215,12 +256,11 @@ def alert(page, state, details, shows):
 # ---------------------------------------------------------------- drill
 def drill(slug, day):
     """Run the real check + alert flow once against a movie that's on sale now."""
-    global MOVIE_URL, MOVIE_NAME, FIRST_DAY
+    global MOVIE_URL, MOVIE_NAME, ONLY_DATE
     MOVIE_URL = f"https://starcineplex.com/movies/{slug}"
     MOVIE_NAME = "🧪 DRILL " + slug.replace("-", " ").title()
-    tomorrow = date.today() + timedelta(days=1)
-    FIRST_DAY = day or f"{tomorrow.day} {tomorrow:%b}"
-    log(f"Drill: {MOVIE_URL} on {FIRST_DAY}")
+    ONLY_DATE = day  # None = every date on the page
+    log(f"Drill: {MOVIE_URL} on {day or 'every date'}")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
@@ -241,7 +281,7 @@ def main():
     ap.add_argument("--test", action="store_true", help="send a test Telegram message and exit")
     ap.add_argument("--drill", metavar="MOVIE_SLUG",
                     help="full alert rehearsal on a movie that's on sale now, e.g. spider-man-brand-new-day")
-    ap.add_argument("--day", help="date button text for --drill, e.g. '3 Dec'")
+    ap.add_argument("--day", help="limit --drill to one date button, e.g. '3 Dec' (default: every date)")
     args = ap.parse_args()
 
     if args.drill:
@@ -253,13 +293,13 @@ def main():
         sys.exit(0 if ok else 1)
 
     if date.today() > STOP_AFTER:
-        log("Past the first-day date; nothing to watch.")
+        log(f"Past WATCH_UNTIL ({STOP_AFTER}); nothing to watch.")
         return
 
     deadline = time.time() + RUN_MINUTES * 60 if RUN_MINUTES else None
-    last = None
-    last_alert_at = 0.0
-    reminders = 0
+    announced = set()   # bookable shows already alerted; a show that sells out and returns alerts again
+    opened = False
+    said_watching = False
     unknown_streak = 0
 
     with sync_playwright() as p:
@@ -282,7 +322,7 @@ def main():
                 if os.getenv("DEBUG") and state != UNKNOWN:
                     dump_debug(page)
                 for s in shows:
-                    log(f"  {s['branch']} ({s['hall']}) {s['time']} {s['extra']}")
+                    log(f"  {s['date']}: {s['branch']} ({s['hall']}) {s['time']} {s['extra']}")
                 break
 
             if state == UNKNOWN:
@@ -294,20 +334,21 @@ def main():
                     sys.exit(1)
             else:
                 unknown_streak = 0
-                now = time.time()
-                if state != last:
-                    if state in (OPEN, DAY1):
+                if state == DAY1:
+                    new = [s for s in shows if show_key(s) not in announced]
+                    if new:
+                        days = list(dict.fromkeys(s["date"] for s in new))
+                        alert(page, state, f"{len(new)} new bookable show(s) on {', '.join(days)}", new)
+                    announced = {show_key(s) for s in shows}
+                    opened = True
+                else:
+                    announced = set()
+                    if state == OPEN and not opened:
                         alert(page, state, details, shows)
-                        last_alert_at, reminders = now, 0
-                    elif last is None:
+                        opened = True
+                    elif state == CLOSED and not said_watching:
                         log("Watching. You'll get a Telegram message when booking opens.")
-                    last = state
-                elif (state == DAY1 and reminders < MAX_REMINDERS
-                      and now - last_alert_at >= REMIND_EVERY_MINUTES * 60):
-                    reminders += 1
-                    telegram(f"⏰ Reminder {reminders}/{MAX_REMINDERS}: {MOVIE_NAME} "
-                             f"{FIRST_DAY} tickets are on sale. {MOVIE_URL}")
-                    last_alert_at = now
+                        said_watching = True
 
             if deadline and time.time() > deadline:
                 log("Run time limit reached; the next scheduled run takes over.")
