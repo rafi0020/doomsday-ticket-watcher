@@ -643,7 +643,7 @@ def main():
                 for chunk in status_message(prev_status):
                     telegram(chunk, owner_only=not STATUS_TO_ALL, quiet=True)
                 prev_status = {show_key(x): x["bookable"] for x in SNAPSHOT}
-                last_status = time.time()
+                last_status = pass_started
             elif state != UNKNOWN:
                 prev_status = {show_key(x): x["bookable"] for x in SNAPSHOT}
 
