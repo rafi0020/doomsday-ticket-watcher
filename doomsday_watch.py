@@ -460,36 +460,54 @@ def telegram(text, owner_only=False, quiet=False):
     return sent > 0
 
 
+def _short(branch):
+    return branch.split(",")[0].strip()
+
+
 def status_message(prev):
-    """Current availability of every show matching the filters, plus what changed."""
+    """Current availability of every show matching the filters, plus what changed.
+    Returns a list of Telegram-sized messages (the first one carries the summary)."""
     now = {show_key(s): s for s in SNAPSHOT}
-    lines = [f"📊 <b>{MOVIE_NAME}: ticket status</b> · {datetime.now():%H:%M}"]
-    if filter_text():
-        lines.append(f"<i>{html.escape(filter_text())}</i>")
     avail = sum(1 for s in SNAPSHOT if s["bookable"])
-    lines.append(f"\n<b>{avail} available</b> of {len(SNAPSHOT)} matching show(s)")
-    last = None
-    for s in SNAPSHOT:
-        if s["date"] != last:
-            lines.append(f"\n<b>{html.escape(s['date'])}</b>")
-            last = s["date"]
-        label = html.escape(f"{s['branch']} ({s['hall']}) {s['time']}")
-        if s["bookable"]:
-            price = html.escape(s["extra"])
-            lines.append(f'✅ <a href="{s["url"]}">{label}</a> {price}' if s.get("url")
-                         else f"✅ {label} {price}")
-        else:
-            lines.append(f"❌ {label} {html.escape(s['extra'] or 'not bookable')}")
-    if not SNAPSHOT:
-        lines.append("\nNo matching shows are listed yet.")
+    head = [f"📊 <b>{MOVIE_NAME}: {avail} of {len(SNAPSHOT)} shows available</b> · {datetime.now():%H:%M}"]
     if prev is not None:
         new = [k for k, s in now.items() if s["bookable"] and not prev.get(k)]
         gone = [k for k, ok in prev.items() if ok and not (k in now and now[k]["bookable"])]
-        fmt = lambda k: html.escape(f"{k[0]} {k[1].split(',')[0]} {k[3]}")
+        fmt = lambda k: html.escape(f"{k[0]} {_short(k[1])} {k[3]}")
         ch = [f"🆕 now available: {', '.join(fmt(k) for k in new)}"] if new else []
         ch += [f"⛔ no longer available: {', '.join(fmt(k) for k in gone)}"] if gone else []
-        lines.append("\n" + ("\n".join(ch) if ch else "No change since the last update."))
-    return "\n".join(lines)
+        head.append("\n".join(ch) if ch else "No change since the last update.")
+    if filter_text():
+        head.append(f"<i>{html.escape(filter_text())}</i>")
+    if not SNAPSHOT:
+        head.append("No matching shows are listed yet.")
+
+    blocks, dates = [], list(dict.fromkeys(s["date"] for s in SNAPSHOT))
+    for d in dates:
+        lines = [f"\n<b>{html.escape(d)}</b>"]
+        branches = list(dict.fromkeys(s["branch"] for s in SNAPSHOT if s["date"] == d))
+        for br in branches:
+            ss = [s for s in SNAPSHOT if s["date"] == d and s["branch"] == br]
+            up = []
+            for s in ss:
+                if s["bookable"]:
+                    label = html.escape(f"{s['time']} {s['extra']}".replace(" from ", " "))
+                    up.append(f'✅ <a href="{s["url"]}">{label}</a>' if s.get("url") else f"✅ {label}")
+            down = [s["time"] for s in ss if not s["bookable"]]
+            if down:
+                up.append("❌ " + html.escape(", ".join(down)))
+            lines.append(f"<b>{html.escape(_short(br))}</b>: " + " · ".join(up))
+        blocks.append("\n".join(lines))
+
+    chunks, cur = [], "\n".join(head)
+    for blk in blocks:
+        if len(cur) + len(blk) + 1 > TELEGRAM_CHUNK:
+            chunks.append(cur)
+            cur = blk.lstrip("\n")
+        else:
+            cur += "\n" + blk
+    chunks.append(cur)
+    return chunks
 
 
 def alert(page, state, details, shows):
@@ -621,7 +639,8 @@ def main():
                 todo = [x for x in SNAPSHOT if x["bookable"]]
                 if todo:
                     seat_links(page, todo)   # only looks up shows without a cached link
-                telegram(status_message(prev_status), owner_only=not STATUS_TO_ALL, quiet=True)
+                for chunk in status_message(prev_status):
+                    telegram(chunk, owner_only=not STATUS_TO_ALL, quiet=True)
                 prev_status = {show_key(x): x["bookable"] for x in SNAPSHOT}
                 last_status = time.time()
             elif state != UNKNOWN:
