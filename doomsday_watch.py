@@ -20,6 +20,8 @@ Environment variables:
   WATCH_UNTIL          last day to watch, YYYY-MM-DD (default 2027-01-31)
   WATCH_DATES          only these date buttons, comma-separated, e.g. "20 Dec,21 Dec" (default: all)
   WATCH_BRANCHES       only cinemas whose name contains one of these, e.g. "SKS Tower,Sony Square"
+  STATUS_EVERY_MINUTES send a status message with the current availability this often (0 = off)
+  STATUS_TO_ALL        1 = status goes to every subscriber, default = only TELEGRAM_CHAT_ID
   WATCH_AFTER          only shows starting at or after this time, 24h, e.g. "19:00"
 
 Usage:
@@ -55,6 +57,9 @@ def _csv(name):
 WATCH_DATES = _csv("WATCH_DATES")
 WATCH_BRANCHES = [b.lower() for b in _csv("WATCH_BRANCHES")]
 WATCH_AFTER = (os.getenv("WATCH_AFTER") or "").strip()   # "HH:MM", empty = any time
+
+STATUS_EVERY_MINUTES = float(os.getenv("STATUS_EVERY_MINUTES") or 0)
+STATUS_TO_ALL = (os.getenv("STATUS_TO_ALL") or "").strip() in ("1", "true", "yes")
 
 CHECK_EVERY_SECONDS = (50, 70)     # random wait between checks
 MAX_SEAT_LINKS = 40                # direct seat links to collect per alert
@@ -159,6 +164,9 @@ def filter_text():
     return " ".join(parts)
 
 
+SNAPSHOT = []   # every show matching the filters on the last check, bookable or not
+
+
 def check(page):
     """Return (state, details, shows); every show dict carries its date label."""
     try:
@@ -185,6 +193,7 @@ def check(page):
 
     labels = [date_label(date_buttons(page).nth(i)) for i in range(n)]
     found = []
+    snap = []
     for label in labels:
         if not label or (ONLY_DATE and label != ONLY_DATE):
             continue
@@ -193,9 +202,13 @@ def check(page):
         date_button(page, label).click()
         page.wait_for_timeout(2_000)
         for s in showtimes(page):
-            if s["bookable"] and wanted(s):
-                s["date"] = label
+            if not wanted(s):
+                continue
+            s["date"] = label
+            snap.append(s)
+            if s["bookable"]:
                 found.append(s)
+    SNAPSHOT[:] = snap
     if not found and (WATCH_DATES or WATCH_BRANCHES or WATCH_AFTER):
         return WAITING, f"No bookable shows yet {filter_text()}.", []
     if found:
@@ -245,12 +258,19 @@ def link_order(shows):
     return out
 
 
+URL_CACHE = {}   # show_key -> seat URL; a show's URL doesn't change, so look it up once
+
+
 def seat_links(page, shows):
     """Click bookable shows to get direct seat-selection URLs (fills s['url'] in place)."""
     started = time.time()
-    for n, s in enumerate(link_order(shows)):
+    for s in shows:
+        if show_key(s) in URL_CACHE:
+            s["url"] = URL_CACHE[show_key(s)]
+    shows_todo = [s for s in shows if not s.get("url")]
+    for n, s in enumerate(link_order(shows_todo)):
         if n >= MAX_SEAT_LINKS or time.time() - started > LINK_BUDGET_SECONDS:
-            log(f"seat links: stopped after {n} of {len(shows)} shows (the rest are listed without a link)")
+            log(f"seat links: stopped after {n} of {len(shows_todo)} shows (the rest are listed without a link)")
             break
         try:
             load_movie_page(page)
@@ -260,6 +280,7 @@ def seat_links(page, shows):
             btn.click(timeout=4_000)  # sold out in the meantime -> disabled -> skip fast
             page.wait_for_url(re.compile(r"/shows/.+/seats"), timeout=10_000)
             s["url"] = page.url
+            URL_CACHE[show_key(s)] = s["url"]
         except Exception as e:
             log(f"no seat link for {s['date']} {s['branch']} {s['time']} (probably just sold out): {str(e).splitlines()[0]}")
     return shows
@@ -425,17 +446,50 @@ def refresh_subscribers():
         send_to(cid, "You're unsubscribed. Send /start to subscribe again.")
 
 
-def telegram(text):
+def telegram(text, owner_only=False, quiet=False):
     """Send to the owner chat(s) and every subscriber. True if at least one got it."""
-    log("TELEGRAM:\n" + re.sub(r"<[^>]+>", "", text))
+    log(("TELEGRAM (status)" if quiet else "TELEGRAM:\n" + re.sub(r"<[^>]+>", "", text)))
     if not (TELEGRAM_BOT_TOKEN and (TELEGRAM_CHAT_ID or load_subs()["chats"])):
         log("Telegram not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)")
         return False
+    targets = owner_ids() if owner_only else recipients()
     sent = 0
-    for cid in recipients():
+    for cid in targets:
         sent += bool(send_to(cid, text))
-    log(f"sent to {sent}/{len(recipients())} chat(s)")
+    log(f"sent to {sent}/{len(targets)} chat(s)")
     return sent > 0
+
+
+def status_message(prev):
+    """Current availability of every show matching the filters, plus what changed."""
+    now = {show_key(s): s for s in SNAPSHOT}
+    lines = [f"📊 <b>{MOVIE_NAME}: ticket status</b> · {datetime.now():%H:%M}"]
+    if filter_text():
+        lines.append(f"<i>{html.escape(filter_text())}</i>")
+    avail = sum(1 for s in SNAPSHOT if s["bookable"])
+    lines.append(f"\n<b>{avail} available</b> of {len(SNAPSHOT)} matching show(s)")
+    last = None
+    for s in SNAPSHOT:
+        if s["date"] != last:
+            lines.append(f"\n<b>{html.escape(s['date'])}</b>")
+            last = s["date"]
+        label = html.escape(f"{s['branch']} ({s['hall']}) {s['time']}")
+        if s["bookable"]:
+            price = html.escape(s["extra"])
+            lines.append(f'✅ <a href="{s["url"]}">{label}</a> {price}' if s.get("url")
+                         else f"✅ {label} {price}")
+        else:
+            lines.append(f"❌ {label} {html.escape(s['extra'] or 'not bookable')}")
+    if not SNAPSHOT:
+        lines.append("\nNo matching shows are listed yet.")
+    if prev is not None:
+        new = [k for k, s in now.items() if s["bookable"] and not prev.get(k)]
+        gone = [k for k, ok in prev.items() if ok and not (k in now and now[k]["bookable"])]
+        fmt = lambda k: html.escape(f"{k[0]} {k[1].split(',')[0]} {k[3]}")
+        ch = [f"🆕 now available: {', '.join(fmt(k) for k in new)}"] if new else []
+        ch += [f"⛔ no longer available: {', '.join(fmt(k) for k in gone)}"] if gone else []
+        lines.append("\n" + ("\n".join(ch) if ch else "No change since the last update."))
+    return "\n".join(lines)
 
 
 def alert(page, state, details, shows):
@@ -508,6 +562,7 @@ def main():
     opened = False
     said_watching = False
     unknown_streak = 0
+    last_status, prev_status = 0.0, None
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -560,6 +615,17 @@ def main():
                     elif state == CLOSED and not said_watching:
                         log("Watching. You'll get a Telegram message when booking opens.")
                         said_watching = True
+
+            if STATUS_EVERY_MINUTES and state != UNKNOWN \
+                    and time.time() - last_status >= STATUS_EVERY_MINUTES * 60 - 20:
+                todo = [x for x in SNAPSHOT if x["bookable"]]
+                if todo:
+                    seat_links(page, todo)   # only looks up shows without a cached link
+                telegram(status_message(prev_status), owner_only=not STATUS_TO_ALL, quiet=True)
+                prev_status = {show_key(x): x["bookable"] for x in SNAPSHOT}
+                last_status = time.time()
+            elif state != UNKNOWN:
+                prev_status = {show_key(x): x["bookable"] for x in SNAPSHOT}
 
             if deadline and time.time() > deadline:
                 log("Run time limit reached; the next scheduled run takes over.")
