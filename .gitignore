@@ -4,3 +4,5 @@ __pycache__/
 debug/
 subscribers.json
 subscribers.json.tmp
+announced.json
+announced.json.tmp

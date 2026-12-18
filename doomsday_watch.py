@@ -46,7 +46,8 @@ ONLY_DATE = None                   # None = watch every date; "20 Dec" = just th
 STOP_AFTER = date.fromisoformat(os.getenv("WATCH_UNTIL") or "2027-01-31")
 
 CHECK_EVERY_SECONDS = (50, 70)     # random wait between checks
-MAX_SEAT_LINKS = 15                # direct seat links to collect per alert
+MAX_SEAT_LINKS = 40                # direct seat links to collect per alert
+LINK_BUDGET_SECONDS = 80           # stop collecting links after this long so alerts stay fast
 TELEGRAM_CHUNK = 3500              # Telegram caps messages at 4096 characters
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -180,9 +181,26 @@ def showtimes(page):
     return rows
 
 
+def link_order(shows):
+    """Round-robin across dates so every date gets links, not just the earliest."""
+    by_date = {}
+    for s in shows:
+        by_date.setdefault(s["date"], []).append(s)
+    out, queues = [], list(by_date.values())
+    while queues:
+        for q in queues:
+            out.append(q.pop(0))
+        queues = [q for q in queues if q]
+    return out
+
+
 def seat_links(page, shows):
-    """Click each bookable show to get its direct seat-selection URL."""
-    for s in shows[:MAX_SEAT_LINKS]:
+    """Click bookable shows to get direct seat-selection URLs (fills s['url'] in place)."""
+    started = time.time()
+    for n, s in enumerate(link_order(shows)):
+        if n >= MAX_SEAT_LINKS or time.time() - started > LINK_BUDGET_SECONDS:
+            log(f"seat links: stopped after {n} of {len(shows)} shows (the rest are listed without a link)")
+            break
         try:
             load_movie_page(page)
             date_button(page, s["date"]).click()
@@ -194,6 +212,29 @@ def seat_links(page, shows):
         except Exception as e:
             log(f"no seat link for {s['date']} {s['branch']} {s['time']} (probably just sold out): {str(e).splitlines()[0]}")
     return shows
+
+
+ANNOUNCED_FILE = os.getenv("ANNOUNCED_FILE") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "announced.json")
+
+
+def load_announced():
+    """Shows already alerted, so a restart doesn't re-send everything."""
+    try:
+        with open(ANNOUNCED_FILE) as f:
+            return {tuple(k) for k in json.load(f)}
+    except Exception:
+        return set()
+
+
+def save_announced(keys):
+    try:
+        tmp = ANNOUNCED_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(sorted(keys), f)
+        os.replace(tmp, ANNOUNCED_FILE)
+    except Exception as e:
+        log(f"could not save {ANNOUNCED_FILE}: {e}")
 
 
 def show_key(s):
@@ -349,8 +390,12 @@ def telegram(text):
 def alert(page, state, details, shows):
     if state == DAY1:
         # Send the headline instantly, then follow up with direct seat links.
+        per_date = {}
+        for sh in shows:
+            per_date[sh["date"]] = per_date.get(sh["date"], 0) + 1
+        counts = "\n".join(f"• {html.escape(d)}: {n} show(s)" for d, n in per_date.items())
         telegram(f"🚨🎟 <b>{MOVIE_NAME}: TICKETS ON SALE!</b>\n\n"
-                 f"{html.escape(details)}\n\nBuy now: {MOVIE_URL}")
+                 f"{html.escape(details)}\n{counts}\n\nBuy now: {MOVIE_URL}")
         shows = seat_links(page, shows)
         for i, chunk in enumerate(show_lines(shows)):
             head = "🎟 <b>Bookable shows, tap to pick seats:</b>\n" if i == 0 else ""
@@ -408,7 +453,7 @@ def main():
         return
 
     deadline = time.time() + RUN_MINUTES * 60 if RUN_MINUTES else None
-    announced = set()   # bookable shows already alerted; a show that sells out and returns alerts again
+    announced = load_announced()   # bookable shows already alerted; a show that sells out and returns alerts again
     opened = False
     said_watching = False
     unknown_streak = 0
@@ -452,9 +497,12 @@ def main():
                         days = list(dict.fromkeys(s["date"] for s in new))
                         alert(page, state, f"{len(new)} new bookable show(s) on {', '.join(days)}", new)
                     announced = {show_key(s) for s in shows}
+                    save_announced(announced)
                     opened = True
                 else:
-                    announced = set()
+                    if announced:
+                        announced = set()
+                        save_announced(announced)
                     if state == OPEN and not opened:
                         alert(page, state, details, shows)
                         opened = True
