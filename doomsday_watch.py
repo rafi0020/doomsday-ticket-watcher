@@ -592,6 +592,7 @@ def main():
         page.on("response", lambda r: r.status >= 400 and FAILED_REQUESTS.append(
             f"HTTP {r.status} {r.url[:120]}"))
         while True:
+            pass_started = time.time()
             refresh_subscribers()
             try:
                 state, details, shows = check(page)
@@ -635,7 +636,7 @@ def main():
                         said_watching = True
 
             if STATUS_EVERY_MINUTES and state != UNKNOWN \
-                    and time.time() - last_status >= STATUS_EVERY_MINUTES * 60 - 20:
+                    and time.time() - last_status >= STATUS_EVERY_MINUTES * 60 - 30:
                 todo = [x for x in SNAPSHOT if x["bookable"]]
                 if todo:
                     seat_links(page, todo)   # only looks up shows without a cached link
@@ -649,7 +650,11 @@ def main():
             if deadline and time.time() > deadline:
                 log("Run time limit reached; the next scheduled run takes over.")
                 break
-            time.sleep(random.uniform(*CHECK_EVERY_SECONDS))
+            if STATUS_EVERY_MINUTES:   # keep the whole cycle close to the status interval
+                wait = max(5, STATUS_EVERY_MINUTES * 60 - (time.time() - pass_started))
+                time.sleep(wait + random.uniform(0, 4))
+            else:
+                time.sleep(random.uniform(*CHECK_EVERY_SECONDS))
         browser.close()
 
 
