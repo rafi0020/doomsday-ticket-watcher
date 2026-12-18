@@ -18,6 +18,9 @@ Environment variables:
   SUBSCRIBERS_FILE     where subscribers are remembered (default: subscribers.json next to this script)
   RUN_MINUTES          stop after this many minutes (0 = run forever)
   WATCH_UNTIL          last day to watch, YYYY-MM-DD (default 2027-01-31)
+  WATCH_DATES          only these date buttons, comma-separated, e.g. "20 Dec,21 Dec" (default: all)
+  WATCH_BRANCHES       only cinemas whose name contains one of these, e.g. "SKS Tower,Sony Square"
+  WATCH_AFTER          only shows starting at or after this time, 24h, e.g. "19:00"
 
 Usage:
   python doomsday_watch.py            # watch
@@ -45,6 +48,14 @@ DATE_RE = re.compile(r"(?<!\d)(\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oc
 ONLY_DATE = None                   # None = watch every date; "20 Dec" = just that one (drill)
 STOP_AFTER = date.fromisoformat(os.getenv("WATCH_UNTIL") or "2027-01-31")
 
+def _csv(name):
+    return [x.strip() for x in (os.getenv(name) or "").split(",") if x.strip()]
+
+
+WATCH_DATES = _csv("WATCH_DATES")
+WATCH_BRANCHES = [b.lower() for b in _csv("WATCH_BRANCHES")]
+WATCH_AFTER = (os.getenv("WATCH_AFTER") or "").strip()   # "HH:MM", empty = any time
+
 CHECK_EVERY_SECONDS = (50, 70)     # random wait between checks
 MAX_SEAT_LINKS = 40                # direct seat links to collect per alert
 LINK_BUDGET_SECONDS = 80           # stop collecting links after this long so alerts stay fast
@@ -60,6 +71,7 @@ RUN_MINUTES = float(os.getenv("RUN_MINUTES", "0") or 0)
 CLOSED = "closed"   # "Bookings open closer to release"
 OPEN = "open"       # booking open, but no bookable show on any date
 DAY1 = "onsale"     # at least one show bookable (name kept from the first-day version)
+WAITING = "waiting" # booking open, but nothing matches the WATCH_* filters yet
 UNKNOWN = "unknown" # page looked unfamiliar
 
 TIME_RE = re.compile(r"\d{1,2}:\d{2}\s*[AP]M", re.I)
@@ -112,6 +124,41 @@ def date_button(page, label):
     return page.locator("button", has_text=re.compile(rf"(?<!\d){re.escape(label)}\b")).first
 
 
+def minutes_of_day(t):
+    """'7:45 PM' -> 1185. Shows after midnight (12:30 AM) count as the end of the day."""
+    m = re.match(r"\s*(\d{1,2}):(\d{2})\s*([AP])M", t, re.I)
+    if not m:
+        return None
+    h, mi, ap = int(m.group(1)) % 12, int(m.group(2)), m.group(3).upper()
+    h += 12 if ap == "P" else 0
+    if h < 6:
+        h += 24
+    return h * 60 + mi
+
+
+def wanted(s):
+    """Apply the WATCH_BRANCHES / WATCH_AFTER filters (dates are filtered while scanning)."""
+    if WATCH_BRANCHES and not any(b in s["branch"].lower() for b in WATCH_BRANCHES):
+        return False
+    if WATCH_AFTER:
+        hh, mm = WATCH_AFTER.split(":")
+        t = minutes_of_day(s["time"])
+        if t is None or t < int(hh) * 60 + int(mm):
+            return False
+    return True
+
+
+def filter_text():
+    parts = []
+    if WATCH_DATES:
+        parts.append("on " + ", ".join(WATCH_DATES))
+    if WATCH_BRANCHES:
+        parts.append("at " + ", ".join(_csv("WATCH_BRANCHES")))
+    if WATCH_AFTER:
+        parts.append(f"from {WATCH_AFTER}")
+    return " ".join(parts)
+
+
 def check(page):
     """Return (state, details, shows); every show dict carries its date label."""
     try:
@@ -141,12 +188,16 @@ def check(page):
     for label in labels:
         if not label or (ONLY_DATE and label != ONLY_DATE):
             continue
+        if WATCH_DATES and label not in WATCH_DATES:
+            continue
         date_button(page, label).click()
         page.wait_for_timeout(2_000)
         for s in showtimes(page):
-            if s["bookable"]:
+            if s["bookable"] and wanted(s):
                 s["date"] = label
                 found.append(s)
+    if not found and (WATCH_DATES or WATCH_BRANCHES or WATCH_AFTER):
+        return WAITING, f"No bookable shows yet {filter_text()}.", []
     if found:
         days = sorted({s["date"] for s in found}, key=labels.index)
         return DAY1, f"{len(found)} bookable show(s) on {', '.join(days)}", found
